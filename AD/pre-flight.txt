@@ -1,0 +1,178 @@
+<#
+.SYNOPSIS
+    Non-destructive pre-flight check before promoting a Windows Server 2025
+    domain controller into an existing Active Directory domain.
+
+.DESCRIPTION
+    Read-only. Makes NO changes to AD. Validates the documented prerequisites
+    for a Server 2025 DC and surfaces the common coexistence gotchas so you can
+    remediate before promotion.
+
+    Run from an existing DC (or a management box with RSAT AD tools) using an
+    account with Domain Admin / Enterprise Admin read rights.
+
+    PASS/WARN/FAIL is advisory. Review every WARN/FAIL before you promote.
+
+.NOTES
+    Requires: RSAT ActiveDirectory module, dcdiag.exe, repadmin.exe, dfsrmig.exe
+#>
+
+[CmdletBinding()]
+param(
+    # Set to the OS version string of the box you intend to promote, for the record.
+    [string]$TargetOS = "Windows Server 2025"
+)
+
+$ErrorActionPreference = 'Continue'
+$results = New-Object System.Collections.Generic.List[object]
+
+function Add-Result {
+    param([string]$Check, [ValidateSet('PASS','WARN','FAIL','INFO')][string]$Status, [string]$Detail)
+    $results.Add([pscustomobject]@{ Check = $Check; Status = $Status; Detail = $Detail })
+    $color = switch ($Status) { 'PASS'{'Green'} 'WARN'{'Yellow'} 'FAIL'{'Red'} default{'Gray'} }
+    Write-Host ("[{0,-4}] {1} :: {2}" -f $Status, $Check, $Detail) -ForegroundColor $color
+}
+
+Write-Host "`n=== AD Pre-Flight for $TargetOS DC — $(Get-Date) ===`n" -ForegroundColor Cyan
+
+# --- Module load -------------------------------------------------------------
+try {
+    Import-Module ActiveDirectory -ErrorAction Stop
+} catch {
+    Add-Result "RSAT ActiveDirectory module" "FAIL" "Could not import AD module. Run from a DC or install RSAT-AD-PowerShell."
+    $results | Format-Table -AutoSize
+    return
+}
+
+# --- Functional levels (need >= Windows2016) --------------------------------
+try {
+    $forest = Get-ADForest
+    $domain = Get-ADDomain
+    $okLevels = @('Windows2016Forest','Windows2016Domain','Windows2025Forest','Windows2025Domain')
+
+    if ($forest.ForestMode -match 'Windows2016|Windows2025') {
+        Add-Result "Forest functional level" "PASS" "$($forest.ForestMode) (>= 2016 required)"
+    } else {
+        Add-Result "Forest functional level" "FAIL" "$($forest.ForestMode) — must be Windows Server 2016 or higher before promoting a 2025 DC."
+    }
+
+    if ($domain.DomainMode -match 'Windows2016|Windows2025') {
+        Add-Result "Domain functional level" "PASS" "$($domain.DomainMode) (>= 2016 required)"
+    } else {
+        Add-Result "Domain functional level" "FAIL" "$($domain.DomainMode) — must be Windows Server 2016 or higher before promoting a 2025 DC."
+    }
+} catch {
+    Add-Result "Functional levels" "FAIL" "Could not read forest/domain mode: $($_.Exception.Message)"
+}
+
+# --- Schema version ----------------------------------------------------------
+# 2016/2019/2022 sit at 87/88; 2025 raises to 91 during forestprep.
+try {
+    $schemaNC = (Get-ADRootDSE).schemaNamingContext
+    $objVer   = (Get-ADObject $schemaNC -Properties objectVersion).objectVersion
+    $map = @{ 87='Server 2016'; 88='Server 2019/2022'; 91='Server 2025' }
+    $label = if ($map.ContainsKey([int]$objVer)) { $map[[int]$objVer] } else { 'Unknown' }
+    if ([int]$objVer -ge 91) {
+        Add-Result "Schema version" "PASS" "objectVersion=$objVer ($label) — already prepped for 2025."
+    } else {
+        Add-Result "Schema version" "INFO" "objectVersion=$objVer ($label). 2025 needs 91; run adprep /forestprep + /domainprep from a 2022 DC and let it replicate BEFORE promoting."
+    }
+} catch {
+    Add-Result "Schema version" "WARN" "Could not read schema objectVersion: $($_.Exception.Message)"
+}
+
+# --- SYSVOL replication must be DFSR, not FRS --------------------------------
+try {
+    $dfsr = & dfsrmig /getglobalstate 2>&1
+    if ($dfsr -match 'Eliminated') {
+        Add-Result "SYSVOL replication (DFSR)" "PASS" "FRS eliminated — SYSVOL on DFSR. Good for 2025."
+    } elseif ($dfsr -match 'DFSR is not|not currently migrating|not been initialized') {
+        Add-Result "SYSVOL replication (DFSR)" "WARN" "dfsrmig reports non-Eliminated/uninitialized state. If still on FRS, MIGRATE to DFSR first — 2025 does not support FRS. Output: $($dfsr -join ' ')"
+    } else {
+        Add-Result "SYSVOL replication (DFSR)" "WARN" "Unexpected dfsrmig output — verify SYSVOL is on DFSR: $($dfsr -join ' ')"
+    }
+} catch {
+    Add-Result "SYSVOL replication (DFSR)" "WARN" "dfsrmig not available or failed: $($_.Exception.Message)"
+}
+
+# --- FSMO role holders (informational) --------------------------------------
+try {
+    $f = Get-ADForest; $d = Get-ADDomain
+    Add-Result "FSMO: Schema Master"        "INFO" $f.SchemaMaster
+    Add-Result "FSMO: Domain Naming Master" "INFO" $f.DomainNamingMaster
+    Add-Result "FSMO: PDC Emulator"         "INFO" $d.PDCEmulator
+    Add-Result "FSMO: RID Master"           "INFO" $d.RIDMaster
+    Add-Result "FSMO: Infrastructure Master""INFO" $d.InfrastructureMaster
+} catch {
+    Add-Result "FSMO roles" "WARN" "Could not enumerate FSMO holders: $($_.Exception.Message)"
+}
+
+# --- Inventory all DCs + OS + reachability ----------------------------------
+try {
+    $dcs = Get-ADDomainController -Filter *
+    foreach ($dc in $dcs) {
+        $reach = Test-Connection -ComputerName $dc.HostName -Count 1 -Quiet -ErrorAction SilentlyContinue
+        $state = if ($reach) { 'reachable' } else { 'UNREACHABLE' }
+        $st = if ($reach) { 'INFO' } else { 'FAIL' }
+        Add-Result "DC: $($dc.HostName)" $st ("Site=$($dc.Site); OS=$($dc.OperatingSystem); GC=$($dc.IsGlobalCatalog); $state")
+    }
+    Add-Result "DC count" "INFO" "$($dcs.Count) domain controller(s) found."
+} catch {
+    Add-Result "DC inventory" "WARN" "Could not enumerate DCs: $($_.Exception.Message)"
+}
+
+# --- Replication summary -----------------------------------------------------
+try {
+    $repl = & repadmin /replsummary 2>&1
+    $fails = $repl | Select-String -Pattern '\s([1-9]\d*)\s*/\s*\d+' # any nonzero failure column
+    if ($repl -match 'experienced the following operations errors' -or $fails) {
+        Add-Result "Replication (repadmin)" "WARN" "Replication errors reported — investigate before promotion. Run: repadmin /replsummary  and  repadmin /showrepl"
+    } else {
+        Add-Result "Replication (repadmin)" "PASS" "No replication failures reported in /replsummary."
+    }
+} catch {
+    Add-Result "Replication (repadmin)" "WARN" "repadmin failed: $($_.Exception.Message)"
+}
+
+# --- dcdiag summary ----------------------------------------------------------
+try {
+    $dcdiag = & dcdiag /s:$($env:COMPUTERNAME) 2>&1
+    $failedTests = ($dcdiag | Select-String -Pattern 'failed test').Line
+    if ($failedTests) {
+        Add-Result "dcdiag" "WARN" ("Failed tests on $($env:COMPUTERNAME): " + ($failedTests -join '; ') + " — run full: dcdiag /e /v")
+    } else {
+        Add-Result "dcdiag" "PASS" "No failed tests on $($env:COMPUTERNAME). Still run 'dcdiag /e /v' across all DCs."
+    }
+} catch {
+    Add-Result "dcdiag" "WARN" "dcdiag failed: $($_.Exception.Message)"
+}
+
+# --- Time hierarchy (PDC should be authoritative) ---------------------------
+try {
+    $src = (w32tm /query /source) 2>&1
+    Add-Result "Time source (this host)" "INFO" "$src — PDC emulator should point to a reliable external source; other DCs sync the domain hierarchy."
+} catch {
+    Add-Result "Time source" "WARN" "w32tm query failed: $($_.Exception.Message)"
+}
+
+# --- Reminders (not auto-checkable) -----------------------------------------
+Add-Result "System State backup" "WARN" "TAKE A VERIFIED SYSTEM-STATE / AD BACKUP of a writable DC before running adprep or promoting."
+Add-Result "Patch level of 2025 media" "WARN" "Build the 2025 DC with current cumulative + April 2026 OOB (KB5091157/KB5091470) to avoid the LSASS promotion reboot-loop."
+Add-Result "3rd-party agent support" "WARN" "Confirm EDR/AV/backup/RMM agents officially support Server 2025 (and the DC role)."
+Add-Result "BadSuccessor / dMSA" "WARN" "Once a 2025 DC exists, ensure CVE-2025-53779 is patched and audit OU CreateChild / dMSA delegation (Get-BadSuccessorOUPermissions.ps1)."
+Add-Result "New site topology" "WARN" "Create the Site, subnets, and site links in AD Sites & Services BEFORE promoting the new-site DC."
+
+# --- Summary -----------------------------------------------------------------
+Write-Host "`n=== SUMMARY ===" -ForegroundColor Cyan
+$results | Group-Object Status | ForEach-Object {
+    Write-Host ("  {0}: {1}" -f $_.Name, $_.Count)
+}
+$hardFail = ($results | Where-Object Status -eq 'FAIL').Count
+if ($hardFail -gt 0) {
+    Write-Host "`nDO NOT PROMOTE until FAIL items are resolved.`n" -ForegroundColor Red
+} else {
+    Write-Host "`nNo hard blockers detected. Review all WARN items, then adprep -> promote.`n" -ForegroundColor Green
+}
+
+# Optional: export
+# $results | Export-Csv -NoTypeInformation -Path ".\AD-PreFlight-$(Get-Date -f yyyyMMdd-HHmm).csv"
